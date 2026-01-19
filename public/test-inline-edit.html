@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Inline Edit Test</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      padding: 40px;
+      background: #f0f0f0;
+    }
+
+    .container {
+      background: white;
+      padding: 40px;
+      border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+      max-width: 800px;
+      margin: 0 auto;
+    }
+
+    h1 {
+      color: #333;
+      margin-bottom: 30px;
+    }
+
+    .test-area {
+      background: white;
+      border: 2px solid #ddd;
+      padding: 30px;
+      min-height: 400px;
+      position: relative;
+    }
+
+    .text-item {
+      position: absolute;
+      color: transparent;
+      cursor: text;
+      pointer-events: auto;
+      white-space: pre;
+      transition: background-color 0.2s ease;
+      user-select: text;
+      padding: 2px;
+    }
+
+    .text-item:hover {
+      background: rgba(0, 120, 212, 0.15);
+      color: rgba(0, 0, 0, 0.3);
+    }
+
+    .text-item[contenteditable="true"] {
+      color: #000000 !important;
+      background: #ffffcc !important;
+      outline: 2px solid #0078d4 !important;
+      box-shadow: 0 0 8px rgba(0, 120, 212, 0.4) !important;
+      z-index: 1000 !important;
+      padding: 2px 4px !important;
+      cursor: text !important;
+    }
+
+    .toolbar {
+      margin-bottom: 20px;
+      padding: 15px;
+      background: #e8e8e8;
+      border-radius: 4px;
+    }
+
+    .toolbar button {
+      padding: 10px 20px;
+      margin-right: 10px;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+      transition: all 0.2s;
+    }
+
+    .toolbar button.active {
+      background: #0078d4;
+      color: white;
+    }
+
+    .toolbar button:not(.active) {
+      background: white;
+      color: #333;
+    }
+
+    .toolbar button:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+    }
+
+    .status {
+      margin-top: 20px;
+      padding: 15px;
+      background: #e8f4fd;
+      border-left: 4px solid #0078d4;
+      border-radius: 4px;
+      font-family: monospace;
+      font-size: 13px;
+    }
+
+    .instructions {
+      background: #fff3cd;
+      border-left: 4px solid #ffc107;
+      padding: 15px;
+      margin-bottom: 20px;
+      border-radius: 4px;
+    }
+
+    .instructions h3 {
+      margin-top: 0;
+      color: #856404;
+    }
+
+    .instructions ol {
+      margin-bottom: 0;
+    }
+
+    .instructions li {
+      margin: 8px 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🧪 Inline Text Editing - Test Page</h1>
+
+    <div class="instructions">
+      <h3>📋 How to Test:</h3>
+      <ol>
+        <li>Click the <strong>"Edit Mode"</strong> button to activate edit mode</li>
+        <li>Click on any text below</li>
+        <li>Text should turn <span style="background: #ffffcc; padding: 2px 6px;">YELLOW</span> with a blue outline</li>
+        <li>Type to edit the text</li>
+        <li>Press Enter to finish editing</li>
+      </ol>
+    </div>
+
+    <div class="toolbar">
+      <button id="editBtn">Edit Mode</button>
+      <button id="selectBtn" class="active">Select Mode</button>
+      <button id="resetBtn">Reset Text</button>
+    </div>
+
+    <div class="test-area" id="testArea">
+      <!-- Sample text items will be added here -->
+    </div>
+
+    <div class="status" id="status">
+      Status: Ready - Click "Edit Mode" then click on text
+    </div>
+  </div>
+
+  <script>
+    // App state
+    const app = {
+      currentTool: 'select'
+    };
+
+    // UI Elements
+    const editBtn = document.getElementById('editBtn');
+    const selectBtn = document.getElementById('selectBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const testArea = document.getElementById('testArea');
+    const status = document.getElementById('status');
+
+    // Sample text data
+    const sampleTexts = [
+      { text: 'Devolución de Equipos', x: 200, y: 50, fontSize: 18 },
+      { text: 'Usuario', x: 50, y: 100, fontSize: 14 },
+      { text: 'MARIN FERNANDO MEDINA POMAREDA', x: 150, y: 100, fontSize: 14 },
+      { text: 'Cargo', x: 50, y: 140, fontSize: 14 },
+      { text: 'INGENIERO GEOTÉCNICO', x: 150, y: 140, fontSize: 14 },
+      { text: 'Click the Edit button above first!', x: 150, y: 200, fontSize: 16 },
+      { text: 'Then click on this text', x: 150, y: 240, fontSize: 16 },
+      { text: 'It should turn YELLOW', x: 150, y: 280, fontSize: 16 }
+    ];
+
+    // Initialize text items
+    function initializeTextItems() {
+      testArea.innerHTML = '';
+      sampleTexts.forEach((item, index) => {
+        const div = document.createElement('div');
+        div.className = 'text-item';
+        div.textContent = item.text;
+        div.style.left = item.x + 'px';
+        div.style.top = item.y + 'px';
+        div.style.fontSize = item.fontSize + 'px';
+        div.dataset.originalText = item.text;
+
+        // Add click handler
+        div.addEventListener('click', (e) => {
+          handleTextClick(div, e);
+        });
+
+        testArea.appendChild(div);
+      });
+      updateStatus('Initialized ' + sampleTexts.length + ' text items');
+    }
+
+    // Handle text click
+    function handleTextClick(divElement, event) {
+      console.log('🖱️ TEXT CLICKED:', divElement.textContent);
+      console.log('   Current tool:', app.currentTool);
+
+      if (app.currentTool === 'edit') {
+        console.log('   ✅ Edit tool active - enabling inline edit');
+        event.stopPropagation();
+        enableInlineEdit(divElement);
+      } else {
+        console.log('   ⚠️ Edit tool not active');
+        updateStatus('⚠️ Please click "Edit Mode" button first!');
+      }
+    }
+
+    // Enable inline editing
+    function enableInlineEdit(divElement) {
+      console.log('✏️ ENABLING EDIT MODE FOR:', divElement.textContent);
+
+      if (divElement.contentEditable === 'true') {
+        console.log('   Already editing, skipping');
+        return;
+      }
+
+      const originalText = divElement.textContent;
+      updateStatus('✏️ Editing: "' + originalText + '"');
+
+      // Make div editable with important styles
+      divElement.contentEditable = 'true';
+      divElement.style.setProperty('background-color', '#ffffcc', 'important');
+      divElement.style.setProperty('color', '#000000', 'important');
+      divElement.style.setProperty('outline', '2px solid #0078d4', 'important');
+      divElement.style.setProperty('padding', '2px 4px', 'important');
+      divElement.style.setProperty('z-index', '1000', 'important');
+      divElement.style.setProperty('box-shadow', '0 0 8px rgba(0, 120, 212, 0.4)', 'important');
+      divElement.focus();
+
+      // Select all text
+      const range = document.createRange();
+      range.selectNodeContents(divElement);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+
+      // Handle when done editing
+      const finishEditing = () => {
+        const newText = divElement.textContent.trim();
+        divElement.contentEditable = 'false';
+        divElement.style.removeProperty('background-color');
+        divElement.style.removeProperty('outline');
+        divElement.style.removeProperty('padding');
+        divElement.style.removeProperty('z-index');
+        divElement.style.removeProperty('box-shadow');
+
+        if (newText !== originalText && newText !== '') {
+          updateStatus('✅ Text changed: "' + originalText + '" → "' + newText + '"');
+        } else {
+          divElement.textContent = originalText;
+          updateStatus('❌ Edit cancelled');
+        }
+      };
+
+      // Keyboard handlers
+      const keyHandler = (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          finishEditing();
+          divElement.removeEventListener('keydown', keyHandler);
+        } else if (e.key === 'Escape') {
+          divElement.textContent = originalText;
+          finishEditing();
+          divElement.removeEventListener('keydown', keyHandler);
+        }
+      };
+
+      divElement.addEventListener('blur', () => {
+        finishEditing();
+        divElement.removeEventListener('keydown', keyHandler);
+      }, { once: true });
+
+      divElement.addEventListener('keydown', keyHandler);
+    }
+
+    // Tool buttons
+    editBtn.addEventListener('click', () => {
+      app.currentTool = 'edit';
+      editBtn.classList.add('active');
+      selectBtn.classList.remove('active');
+      updateStatus('✅ Edit Mode Active - Click on text to edit');
+    });
+
+    selectBtn.addEventListener('click', () => {
+      app.currentTool = 'select';
+      selectBtn.classList.add('active');
+      editBtn.classList.remove('active');
+      updateStatus('Select Mode Active');
+    });
+
+    resetBtn.addEventListener('click', () => {
+      initializeTextItems();
+    });
+
+    // Update status
+    function updateStatus(message) {
+      status.textContent = 'Status: ' + message;
+      console.log('📊', message);
+    }
+
+    // Initialize on load
+    initializeTextItems();
+  </script>
+</body>
+</html>
