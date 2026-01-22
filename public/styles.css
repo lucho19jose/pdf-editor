@@ -463,6 +463,16 @@ body {
   box-shadow: var(--shadow);
 }
 
+/* Hidden viewer - used when no document is loaded but we need canvas elements in DOM */
+.hidden-viewer {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
 #pdfCanvas {
   display: block;
 }
@@ -520,6 +530,21 @@ body {
   /* The replacement text is rendered by Fabric.js on the annotation layer */
 }
 
+/* Editing cover div - covers original PDF canvas text */
+/* Must be above PDF canvas (z-index 0) but below Fabric canvas (z-index 500) */
+.editing-cover-div,
+.text-cover-div {
+  position: absolute;
+  background: white;
+  z-index: 400;
+  pointer-events: none;
+}
+
+/* Permanent cover - stays after editing completes */
+.text-cover-div.permanent {
+  z-index: 400;
+}
+
 .text-layer .text-item:hover {
   background: rgba(0, 120, 212, 0.15);
   color: rgba(0, 0, 0, 0.3);
@@ -559,22 +584,47 @@ body {
 /* Inline Text Editor */
 .inline-text-editor {
   position: absolute;
-  background: white !important;
+  background: transparent !important;
   color: #000 !important;
   border: 2px solid var(--accent-color) !important;
   outline: none !important;
-  padding: 4px !important;
+  padding: 0 !important;
   margin: 0 !important;
   font-family: inherit;
-  line-height: 1.2 !important;
-  resize: both !important;
+  line-height: 1 !important;
+  resize: none !important;
   overflow: hidden !important;
   z-index: 10000 !important;
   box-shadow: 0 4px 12px rgba(0, 120, 212, 0.3) !important;
   border-radius: 2px !important;
+  transform: translateZ(0);
 }
 
 .inline-text-editor:focus {
+  border-color: var(--accent-hover) !important;
+  box-shadow: 0 4px 16px rgba(0, 120, 212, 0.5) !important;
+}
+
+/* Block-based inline editor */
+.text-block-editor {
+  position: absolute;
+  background: transparent !important;
+  color: #000 !important;
+  border: 2px solid var(--accent-color) !important;
+  outline: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  resize: none !important;
+  overflow: auto !important;
+  z-index: 10000 !important;
+  box-shadow: 0 4px 12px rgba(0, 120, 212, 0.3) !important;
+  border-radius: 2px !important;
+  white-space: pre-wrap !important;
+  line-height: 1.2 !important;
+  transform: translateZ(0);
+}
+
+.text-block-editor:focus {
   border-color: var(--accent-hover) !important;
   box-shadow: 0 4px 16px rgba(0, 120, 212, 0.5) !important;
 }

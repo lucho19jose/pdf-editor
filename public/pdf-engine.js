@@ -28,6 +28,8 @@ class PDFEngine {
     this.textObjects = new Map();       // Page -> Text objects
     this.annotations = new Map();       // Page -> Annotations
     this.modifications = new Map();     // Page -> Pending modifications
+    this.textBlocks = new Map();        // Page -> Text blocks (paragraphs)
+    this.blockIndexMap = new Map();     // Page -> Map(itemIndex -> block)
 
     // Undo/Redo
     this.history = [];
@@ -91,6 +93,8 @@ class PDFEngine {
         this.textObjects.set(i, []);
         this.annotations.set(i, []);
         this.modifications.set(i, []);
+        this.textBlocks.set(i, []);
+        this.blockIndexMap.set(i, new Map());
       }
 
       this.currentPage = 1;
@@ -203,11 +207,16 @@ class PDFEngine {
           div.style.userSelect = 'text';
 
           // Store metadata for editing
+          // Note: tx[4] and tx[5] are already in screen coordinates after viewport transform
+          // tx[4] = X from left, tx[5] = Y from top (viewport transform handles the flip)
           div.dataset.text = item.str;
           div.dataset.itemIndex = index;
           div.dataset.x = tx[4];
-          div.dataset.y = (viewport.height - tx[5]);
+          div.dataset.y = tx[5];  // Already in screen coords - Y from top
           div.dataset.fontSize = fontSize;
+          div.dataset.scale = viewport.scale;
+          div.dataset.isReversed = item.transform && item.transform[0] < 0 ? '1' : '0';
+          div.dataset.textWidth = item.width || 0;
           div.dataset.angle = angle;
 
           div.addEventListener('click', (e) => {
@@ -222,7 +231,7 @@ class PDFEngine {
             text: item.str,
             index: index,
             x: tx[4],
-            y: viewport.height - tx[5],
+            y: tx[5],  // Already in screen coords - Y from top
             fontSize: fontSize,
             angle: angle,
             transform: item.transform,
@@ -244,7 +253,7 @@ class PDFEngine {
           div.className = 'text-item';
           div.textContent = item.str;
           div.style.left = tx[4] + 'px';
-          div.style.top = (viewport.height - tx[5]) + 'px';
+          div.style.top = tx[5] + 'px';  // Already in screen coords
           div.style.fontSize = fontSize + 'px';
           if (angleDeg !== 0) {
             div.style.transform = `rotate(${-angleDeg}deg)`;
@@ -257,8 +266,11 @@ class PDFEngine {
           div.dataset.text = item.str;
           div.dataset.itemIndex = index;
           div.dataset.x = tx[4];
-          div.dataset.y = (viewport.height - tx[5]);
+          div.dataset.y = tx[5];  // Already in screen coords
           div.dataset.fontSize = fontSize;
+          div.dataset.scale = viewport.scale;
+          div.dataset.isReversed = item.transform && item.transform[0] < 0 ? '1' : '0';
+          div.dataset.textWidth = item.width || 0;
           div.dataset.angle = angle;
 
           div.addEventListener('click', (e) => {
@@ -275,7 +287,7 @@ class PDFEngine {
             text: item.str,
             index: index,
             x: tx[4],
-            y: viewport.height - tx[5],
+            y: tx[5],  // Already in screen coords - Y from top
             fontSize: fontSize,
             angle: angle,
             transform: item.transform,
@@ -287,6 +299,9 @@ class PDFEngine {
       }
 
       this.textObjects.set(this.currentPage, textItems);
+      const blockResult = this.buildTextBlocks(textItems);
+      this.textBlocks.set(this.currentPage, blockResult.blocks);
+      this.blockIndexMap.set(this.currentPage, blockResult.itemIndexMap);
       this.applyTextReplacementsToLayer(this.currentPage);
     } catch (error) {
       console.error('Error rendering text layer:', error);
@@ -302,6 +317,9 @@ class PDFEngine {
 
     textItems.forEach(item => {
       const match = replacements.find(rep => {
+        if (Array.isArray(rep.itemIndices) && rep.itemIndices.includes(item.index)) {
+          return true;
+        }
         if (Number.isFinite(rep.itemIndex) && Number.isFinite(item.index)) {
           return rep.itemIndex === item.index;
         }
@@ -319,6 +337,147 @@ class PDFEngine {
         item.element.classList.add('replaced');
       }
     });
+  }
+
+  buildTextBlocks(textItems) {
+    const items = (textItems || []).filter(item => item && item.text && item.text.trim() !== '');
+    if (items.length === 0) {
+      return { blocks: [], itemIndexMap: new Map() };
+    }
+
+    const lines = [];
+
+    items.forEach(item => {
+      const tolerance = Math.max(2, (item.fontSize || 10) * 0.5);
+      let line = lines.find(l => Math.abs(item.y - l.y) <= l.tolerance);
+
+      if (!line) {
+        line = {
+          y: item.y,
+          tolerance,
+          items: [],
+          maxFontSize: item.fontSize || 10,
+          minX: item.x,
+          maxX: item.x + (item.width || 0)
+        };
+        lines.push(line);
+      }
+
+      line.items.push(item);
+      line.maxFontSize = Math.max(line.maxFontSize, item.fontSize || 10);
+      line.minX = Math.min(line.minX, item.x);
+      line.maxX = Math.max(line.maxX, item.x + (item.width || 0));
+    });
+
+    lines.forEach(line => {
+      line.items.sort((a, b) => a.x - b.x);
+      let text = '';
+      let prev = null;
+      line.items.forEach(it => {
+        const token = it.text || '';
+        if (prev) {
+          const gap = it.x - (prev.x + (prev.width || 0));
+          if (gap > (line.maxFontSize * 0.2)) {
+            text += ' ';
+          }
+        }
+        text += token;
+        prev = it;
+      });
+      line.text = text;
+      line.height = line.maxFontSize * 1.2;
+    });
+
+    lines.sort((a, b) => (a.y - b.y) || (a.minX - b.minX));
+
+    const blocks = [];
+    const itemIndexMap = new Map();
+    let current = null;
+
+    lines.forEach(line => {
+      if (!current) {
+        current = {
+          id: `block-${this.currentPage}-${blocks.length + 1}`,
+          lines: [line],
+          x: line.minX,
+          y: line.y,
+          maxX: line.maxX,
+          maxY: line.y + line.height,
+          fontSizeSum: line.maxFontSize,
+          lineCount: 1
+        };
+        return;
+      }
+
+      const gap = line.y - current.maxY;
+      const avgLineHeight = (current.fontSizeSum / current.lineCount) * 1.2;
+      const sameParagraph = gap <= avgLineHeight * 1.5;
+
+      if (!sameParagraph) {
+        blocks.push(current);
+        current = {
+          id: `block-${this.currentPage}-${blocks.length + 1}`,
+          lines: [line],
+          x: line.minX,
+          y: line.y,
+          maxX: line.maxX,
+          maxY: line.y + line.height,
+          fontSizeSum: line.maxFontSize,
+          lineCount: 1
+        };
+        return;
+      }
+
+      current.lines.push(line);
+      current.x = Math.min(current.x, line.minX);
+      current.maxX = Math.max(current.maxX, line.maxX);
+      current.maxY = Math.max(current.maxY, line.y + line.height);
+      current.fontSizeSum += line.maxFontSize;
+      current.lineCount += 1;
+    });
+
+    if (current) {
+      blocks.push(current);
+    }
+
+    const finalizedBlocks = blocks.map(block => {
+      const blockText = block.lines.map(l => l.text).join('\n').trim();
+      const itemIndices = [];
+      const itemsInBlock = [];
+
+      block.lines.forEach(l => {
+        l.items.forEach(it => {
+          if (!itemIndices.includes(it.index)) {
+            itemIndices.push(it.index);
+          }
+          itemsInBlock.push(it);
+        });
+      });
+
+      const fontSize = block.lineCount > 0 ? (block.fontSizeSum / block.lineCount) : 12;
+      const result = {
+        id: block.id,
+        x: block.x,
+        y: block.y,
+        width: Math.max(20, block.maxX - block.x),
+        height: Math.max(12, block.maxY - block.y),
+        text: blockText,
+        fontSize,
+        itemIndices,
+        items: itemsInBlock
+      };
+
+      itemIndices.forEach(index => itemIndexMap.set(index, result));
+      return result;
+    });
+
+    return { blocks: finalizedBlocks, itemIndexMap };
+  }
+
+  getBlockForItemIndex(pageNumber, itemIndex) {
+    const map = this.blockIndexMap.get(pageNumber);
+    if (!map) return null;
+    return map.get(itemIndex) || null;
   }
 
   // ============================================
@@ -341,6 +500,43 @@ class PDFEngine {
 
     console.log('   Making element editable...');
 
+    // Get position data for the white cover
+    const divRect = divElement.getBoundingClientRect();
+    const containerRect = this.textLayer.parentElement.getBoundingClientRect();
+    const coverPadding = 1;
+    const dataX = parseFloat(divElement.dataset.x);
+    const dataY = parseFloat(divElement.dataset.y);
+    const x = Number.isFinite(dataX) ? dataX : (divRect.left - containerRect.left);
+    const y = Number.isFinite(dataY) ? dataY : (divRect.top - containerRect.top);
+    const width = divRect.width;
+    const height = divRect.height;
+
+    // CRITICAL FIX: Create a DOM-based white cover div to hide the original PDF canvas text
+    // This must be a DOM element (not Fabric.js) because:
+    // - Fabric canvas has z-index: 500
+    // - Text layer has z-index: 600
+    // - We need the cover to be ABOVE the PDF canvas (z-index 0) to hide original text
+    // - But BELOW the text layer (z-index 600) so it doesn't interfere with editing
+    // Solution: Insert the cover div into the pdf-container with z-index 550
+    const editingCoverDiv = document.createElement('div');
+    editingCoverDiv.className = 'editing-cover-div';
+    editingCoverDiv.dataset.itemIndex = divElement.dataset.itemIndex;
+    editingCoverDiv.style.cssText = `
+      position: absolute;
+      left: ${x - 2}px;
+      top: ${y - 2}px;
+      width: ${width + 4}px;
+      height: ${height + 4}px;
+      background: white;
+      z-index: 400;
+      pointer-events: none;
+    `;
+
+    // Insert into the pdf-container (parent of text layer)
+    const pdfContainer = this.textLayer.parentElement;
+    pdfContainer.appendChild(editingCoverDiv);
+    console.log('   Added DOM white cover to hide PDF canvas text at z-index 400');
+
     // Make div editable
     divElement.contentEditable = 'true';
     divElement.classList.add('editing');
@@ -355,6 +551,7 @@ class PDFEngine {
     selection.addRange(range);
 
     let hasUserInput = false;
+    let hasFinished = false;
 
     const inputHandler = () => {
       hasUserInput = true;
@@ -362,23 +559,39 @@ class PDFEngine {
 
     divElement.addEventListener('input', inputHandler);
 
+    // Helper function to remove the editing cover
+    const removeEditingCover = () => {
+      if (editingCoverDiv && editingCoverDiv.parentElement) {
+        editingCoverDiv.parentElement.removeChild(editingCoverDiv);
+        console.log('   Removed DOM editing cover');
+      }
+    };
+
     // Handle when done editing
-    const finishEditing = () => {
+    const finishEditing = (wasCancelled = false) => {
+      if (hasFinished) {
+        return;
+      }
+      hasFinished = true;
+
       const newText = divElement.textContent.trim();
 
       divElement.contentEditable = 'false';
+      divElement.classList.remove('editing');
       divElement.removeEventListener('input', inputHandler);
 
       const selection = window.getSelection();
       if (selection) selection.removeAllRanges();
 
-      if (newText !== '' && (hasUserInput || newText !== originalText)) {
+      if (!wasCancelled && newText !== '' && (hasUserInput || newText !== originalText)) {
         // Text was changed - replace with Fabric overlay
-        // Don't restore original styles - replaceTextInPDF will hide this element
-        this.replaceTextInPDF(divElement, originalText, newText, viewport);
+        // Keep the cover div - it will be removed when we add the permanent Fabric cover
+        // Pass the cover div to replaceTextInPDF so it can handle the transition
+        this.replaceTextInPDF(divElement, originalText, newText, viewport, editingCoverDiv);
         divElement.dataset.text = newText;
       } else {
-        // Restore original if empty or unchanged
+        // Cancelled or unchanged - restore original and remove the cover
+        removeEditingCover();
         divElement.textContent = originalText;
         divElement.className = originalClass;
         if (originalStyle) {
@@ -391,7 +604,8 @@ class PDFEngine {
 
     // Handle blur (click away)
     const blurHandler = () => {
-      finishEditing();
+      if (hasFinished) return;
+      finishEditing(false);
       divElement.removeEventListener('blur', blurHandler);
       divElement.removeEventListener('keydown', keyHandler);
     };
@@ -400,12 +614,12 @@ class PDFEngine {
     const keyHandler = (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        finishEditing();
+        finishEditing(false);
         divElement.removeEventListener('blur', blurHandler);
         divElement.removeEventListener('keydown', keyHandler);
       } else if (e.key === 'Escape') {
-        divElement.textContent = originalText;
-        finishEditing();
+        e.preventDefault();
+        finishEditing(true); // Mark as cancelled
         divElement.removeEventListener('blur', blurHandler);
         divElement.removeEventListener('keydown', keyHandler);
       }
@@ -415,30 +629,242 @@ class PDFEngine {
     divElement.addEventListener('keydown', keyHandler);
   }
 
-  replaceTextInPDF(divElement, oldText, newText, viewport) {
-    const fontSize = parseFloat(divElement.dataset.fontSize);
+  enableInlineBlockEdit(block, viewport) {
+    console.warn('Block edit disabled; use inline editing instead.');
+    return;
+    if (!block || !block.items || block.items.length === 0) return;
+
+    if (this.activeBlockEditor && this.activeBlockEditor.blockId === block.id) {
+      return;
+    }
+
+    if (this.activeBlockEditor) {
+      this.activeBlockEditor.cleanup();
+      this.activeBlockEditor = null;
+    }
+
+    const pdfContainer = this.textLayer.parentElement;
+    const editor = document.createElement('div');
+    editor.className = 'text-block-editor';
+    editor.contentEditable = 'true';
+    editor.setAttribute('spellcheck', 'false');
+    editor.style.left = `${block.x}px`;
+    editor.style.top = `${block.y}px`;
+    editor.style.width = `${Math.max(block.width + 20, 120)}px`;
+    editor.style.height = `${Math.max(block.height + 8, 24)}px`;
+    editor.style.fontSize = `${Math.max(block.fontSize, 10)}px`;
+    editor.style.lineHeight = '1.2';
+    editor.style.fontFamily = 'Helvetica, Arial, sans-serif';
+    editor.textContent = block.text || '';
+
+    const editingCoverDiv = document.createElement('div');
+    editingCoverDiv.className = 'editing-cover-div';
+    editingCoverDiv.style.cssText = `
+      position: absolute;
+      left: ${block.x - 2}px;
+      top: ${block.y - 2}px;
+      width: ${block.width + 4}px;
+      height: ${block.height + 4}px;
+      background: white;
+      z-index: 550;
+      pointer-events: none;
+    `;
+
+    const originalStates = block.items.map(item => ({
+      element: item.element,
+      text: item.element ? item.element.textContent : '',
+      className: item.element ? item.element.className : '',
+      style: item.element ? item.element.getAttribute('style') || '' : ''
+    }));
+
+    const hideOriginals = () => {
+      block.items.forEach(item => {
+        if (!item.element) return;
+        item.element.textContent = '';
+        item.element.style.cssText = 'visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; display: none !important;';
+        item.element.classList.add('replaced');
+      });
+    };
+
+    const restoreOriginals = () => {
+      originalStates.forEach(state => {
+        if (!state.element) return;
+        state.element.textContent = state.text;
+        state.element.className = state.className;
+        if (state.style) {
+          state.element.setAttribute('style', state.style);
+        } else {
+          state.element.removeAttribute('style');
+        }
+      });
+    };
+
+    const removeEditingCover = () => {
+      if (editingCoverDiv.parentElement) {
+        editingCoverDiv.parentElement.removeChild(editingCoverDiv);
+      }
+    };
+
+    let hasFinished = false;
+
+    const finishEditing = (wasCancelled = false) => {
+      if (hasFinished) return;
+      hasFinished = true;
+
+      const rawText = editor.innerText || '';
+      const newText = rawText.replace(/\r\n/g, '\n').trimEnd();
+
+      editor.contentEditable = 'false';
+
+      if (!wasCancelled && newText !== '' && newText !== block.text) {
+        const pageMods = this.modifications.get(this.currentPage) || [];
+        pageMods.push({
+          x: block.x,
+          y: block.y,
+          width: block.width,
+          height: block.height,
+          oldText: block.text,
+          newText,
+          itemIndices: [...block.itemIndices]
+        });
+        this.modifications.set(this.currentPage, pageMods);
+
+        hideOriginals();
+
+        const coverRect = new fabric.Rect({
+          left: block.x - 2,
+          top: block.y - 2,
+          width: block.width + 4,
+          height: block.height + 4,
+          fill: 'white',
+          stroke: 'white',
+          strokeWidth: 0,
+          selectable: false,
+          evented: false
+        });
+        coverRect.customType = 'text-cover';
+        coverRect.itemIndices = [...block.itemIndices];
+        this.fabricCanvas.add(coverRect);
+        if (this.fabricCanvas.sendObjectToBack) {
+          this.fabricCanvas.sendObjectToBack(coverRect);
+        } else {
+          this.fabricCanvas.moveTo(coverRect, 0);
+        }
+
+        const textbox = new fabric.Textbox(newText, {
+          left: block.x,
+          top: block.y,
+          fontSize: Math.max(block.fontSize, 10),
+          fontFamily: 'Helvetica',
+          fill: '#000000',
+          width: Math.max(block.width + 50, 200),
+          selectable: true,
+          editable: true,
+          hasControls: true
+        });
+
+        textbox.customType = 'replacement-text';
+        textbox.originalText = block.text;
+        textbox.itemIndices = [...block.itemIndices];
+
+        this.fabricCanvas.add(textbox);
+        this.fabricCanvas.renderAll();
+        this.saveCurrentPageAnnotations();
+        this.emitStateChange('text-replaced', { oldText: block.text, newText });
+      } else {
+        restoreOriginals();
+      }
+
+      removeEditingCover();
+      if (editor.parentElement) {
+        editor.parentElement.removeChild(editor);
+      }
+      this.activeBlockEditor = null;
+    };
+
+    const blurHandler = () => {
+      finishEditing(false);
+    };
+
+    const keyHandler = (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        finishEditing(false);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        finishEditing(true);
+      }
+    };
+
+    editor.addEventListener('blur', blurHandler);
+    editor.addEventListener('keydown', keyHandler);
+
+    pdfContainer.appendChild(editingCoverDiv);
+    pdfContainer.appendChild(editor);
+
+    editor.focus();
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    this.activeBlockEditor = {
+      blockId: block.id,
+      cleanup: () => {
+        editor.removeEventListener('blur', blurHandler);
+        editor.removeEventListener('keydown', keyHandler);
+        removeEditingCover();
+        if (editor.parentElement) editor.parentElement.removeChild(editor);
+        restoreOriginals();
+      }
+    };
+  }
+
+  replaceTextInPDF(divElement, oldText, newText, viewport, editingCoverDiv = null) {
+    const fontSize = parseFloat(divElement.dataset.fontSize) || 12;
     const angle = parseFloat(divElement.dataset.angle) || 0;
 
     // Get the bounding rect of the div element relative to the pdf container
     const divRect = divElement.getBoundingClientRect();
     const containerRect = this.textLayer.parentElement.getBoundingClientRect();
 
-    // Prefer original text-layer coordinates to keep position stable after editing
+    const itemIndex = Number.parseInt(divElement.dataset.itemIndex, 10);
     const dataX = parseFloat(divElement.dataset.x);
     const dataY = parseFloat(divElement.dataset.y);
-    const itemIndex = Number.parseInt(divElement.dataset.itemIndex, 10);
+    const sourceScale = parseFloat(divElement.dataset.scale) || 1;
+    const isReversed = divElement.dataset.isReversed === '1';
+    const sourceTextWidth = parseFloat(divElement.dataset.textWidth) || 0;
 
-    // Calculate position relative to the container
+    // Use dataset coordinates when available to avoid layout shift rounding
     const x = Number.isFinite(dataX) ? dataX : (divRect.left - containerRect.left);
     const y = Number.isFinite(dataY) ? dataY : (divRect.top - containerRect.top);
-    const width = divRect.width;
-    const height = divRect.height;
+    const width = Math.max(1, divRect.width);
+    const height = Math.max(1, divRect.height);
+    const coverPadding = 1;
 
     console.log('📍 Text replacement position:', { x, y, width, height, fontSize });
 
-    // Record replacement so it persists across re-renders
+    // Record replacement so it persists across re-renders (dedupe by itemIndex)
     const pageMods = this.modifications.get(this.currentPage) || [];
-    pageMods.push({ x, y, width, height, oldText, newText, itemIndex });
+    const existingIndex = pageMods.findIndex(mod => mod.itemIndex === itemIndex);
+    const replacement = {
+      x,
+      y,
+      width,
+      height,
+      oldText,
+      newText,
+      itemIndex,
+      sourceScale,
+      isReversed,
+      sourceTextWidth
+    };
+    if (existingIndex >= 0) {
+      pageMods[existingIndex] = replacement;
+    } else {
+      pageMods.push(replacement);
+    }
     this.modifications.set(this.currentPage, pageMods);
 
     // IMPORTANT: Completely hide and clear the original text element in the text layer
@@ -447,48 +873,99 @@ class PDFEngine {
     divElement.style.cssText = 'visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; display: none !important;';
     divElement.classList.add('replaced');
 
-    // Hide the original text in the PDF canvas by covering it with white rectangle
-    const coverRect = new fabric.Rect({
-      left: x - 2,
-      top: y - 2,
-      width: width + 4,
-      height: height + 4,
-      fill: 'white',
-      stroke: 'white',
-      strokeWidth: 0,
-      selectable: false,
-      evented: false
+    // Check if there's an existing editing-cover from enableInlineTextEdit
+    // If so, convert it to a permanent text-cover instead of creating a duplicate
+    let coverRect = this.fabricCanvas.getObjects().find(obj => {
+      if (obj.customType !== 'editing-cover') return false;
+      if (obj.targetElement === divElement) return true;
+      if (obj.targetItemIndex === itemIndex) return true;
+      if (obj.itemIndex === itemIndex) return true;
+      return false;
     });
-    coverRect.customType = 'text-cover';
-    coverRect.itemIndex = itemIndex; // Store reference for later removal if needed
-    this.fabricCanvas.add(coverRect);
-    // In Fabric.js 7.x, use sendObjectToBack on canvas or move the object
-    if (this.fabricCanvas.sendObjectToBack) {
-      this.fabricCanvas.sendObjectToBack(coverRect);
+
+    if (coverRect) {
+      // Reuse the existing cover - just update its type and remove the element reference
+      coverRect.set({
+        left: x - coverPadding,
+        top: y - coverPadding,
+        width: width + coverPadding * 2,
+        height: height + coverPadding * 2
+      });
+      coverRect.customType = 'text-cover';
+      coverRect.itemIndex = itemIndex;
+      delete coverRect.targetElement;
+      delete coverRect.targetItemIndex;
+      coverRect.setCoords();
+      console.log('   Reusing existing editing cover as permanent text-cover');
     } else {
-      // Fallback: move to back by reordering
-      this.fabricCanvas.moveTo(coverRect, 0);
+      // No existing cover found, create a new one (fallback)
+      coverRect = new fabric.Rect({
+        left: x - coverPadding,
+        top: y - coverPadding,
+        width: width + coverPadding * 2,
+        height: height + coverPadding * 2,
+        fill: 'white',
+        stroke: 'white',
+        strokeWidth: 0,
+        selectable: false,
+        evented: false
+      });
+      coverRect.customType = 'text-cover';
+      coverRect.itemIndex = itemIndex;
+      this.fabricCanvas.add(coverRect);
+      // Send to back so it covers PDF canvas but not other annotations
+      if (this.fabricCanvas.sendObjectToBack) {
+        this.fabricCanvas.sendObjectToBack(coverRect);
+      } else {
+        this.fabricCanvas.moveTo(coverRect, 0);
+      }
+      console.log('   Created new text-cover (no existing editing cover found)');
     }
 
     // Add new text as Fabric textbox at the same position as the original text
+    // FIX: Adjust for Fabric.js textbox padding/baseline to align with original text
+    // Fabric textboxes have internal padding and baseline offset that shifts text
     const textbox = new fabric.Textbox(newText, {
       left: x,
-      top: y,
+      top: y, // Use exact position from dataset
       fontSize: fontSize,
       fontFamily: 'Helvetica',
       fill: '#000000',
       width: Math.max(width + 50, 200),
+      lineHeight: 1,
+      originX: 'left',
+      originY: 'top',
       selectable: true,
       editable: true,
-      hasControls: true
+      hasControls: true,
+      textAlign: 'left',
+      splitByGrapheme: false
     });
 
     textbox.customType = 'replacement-text';
     textbox.originalText = oldText;
     textbox.itemIndex = itemIndex; // Store reference to original item
+    textbox.sourceScale = sourceScale;
+    textbox.isReversed = isReversed;
+    textbox.sourceTextWidth = sourceTextWidth;
 
+    const existingText = this.fabricCanvas.getObjects().find(obj =>
+      obj.customType === 'replacement-text' && obj.itemIndex === itemIndex
+    );
+    if (existingText) {
+      this.fabricCanvas.remove(existingText);
+    }
     this.fabricCanvas.add(textbox);
     this.fabricCanvas.renderAll();
+
+    // IMPORTANT: Keep the editing cover div as a permanent cover!
+    // Don't remove it - it needs to stay to hide the original PDF canvas text
+    if (editingCoverDiv && editingCoverDiv.parentElement) {
+      // Convert from temporary editing cover to permanent cover
+      editingCoverDiv.className = 'text-cover-div permanent';
+      editingCoverDiv.dataset.permanent = 'true';
+      console.log('   Converted editing cover to permanent cover (keeping it)');
+    }
 
     // Persist annotations so replacement survives re-render
     this.saveCurrentPageAnnotations();
@@ -555,7 +1032,22 @@ class PDFEngine {
 
     // Restore saved annotations for this page
     const pageAnnotations = this.annotations.get(pageNumber) || [];
-    pageAnnotations.forEach(annotation => {
+    
+    // First pass: add covers (they need to be at the back)
+    const covers = pageAnnotations.filter(a => a.customType === 'text-cover');
+    const others = pageAnnotations.filter(a => a.customType !== 'text-cover');
+    
+    covers.forEach(annotation => {
+      const obj = this.deserializeObject(annotation);
+      if (obj) {
+        obj.__skipHistory = true;
+        this.fabricCanvas.add(obj);
+        delete obj.__skipHistory;
+      }
+    });
+    
+    // Second pass: add other annotations on top
+    others.forEach(annotation => {
       const obj = this.deserializeObject(annotation);
       if (obj) {
         obj.__skipHistory = true;
@@ -748,9 +1240,10 @@ class PDFEngine {
 
         const page = this.pdfLibDoc.getPages()[pageNum - 1];
         const { width, height } = page.getSize();
+        const pageScale = this.getViewportScaleForPage(pageNum);
 
         for (const annotation of pageAnnotations) {
-          await this.applyAnnotationToPage(page, annotation, width, height);
+          await this.applyAnnotationToPage(page, annotation, width, height, pageScale);
         }
       }
 
@@ -764,25 +1257,53 @@ class PDFEngine {
     }
   }
 
-  async applyAnnotationToPage(page, annotation, pageWidth, pageHeight) {
+  getViewportScaleForPage(pageNumber) {
+    const textItems = this.textObjects.get(pageNumber) || [];
+    for (const item of textItems) {
+      const scale = parseFloat(item.element?.dataset?.scale);
+      if (Number.isFinite(scale) && scale > 0) {
+        return scale;
+      }
+    }
+    return this.scale || 1;
+  }
+
+  async applyAnnotationToPage(page, annotation, pageWidth, pageHeight, pageScale = 1) {
     try {
+      // Skip temporary editing covers
+      if (annotation.customType === 'editing-cover') {
+        return;
+      }
+
+      const top = annotation.top || 0;
+      const height = annotation.height || 0;
+      const fontSize = annotation.fontSize || 12;
+      const annotationScale = annotation.sourceScale || pageScale || 1;
+      const scale = annotationScale || 1;
+
       // Convert Fabric.js coordinates to PDF coordinates
-      const pdfY = pageHeight - annotation.top - (annotation.height || 0);
+      const pdfYForRect = pageHeight - (top / scale) - (height / scale);
+      const pdfYForText = pageHeight - (top / scale) - ((annotation.fontSize || height || fontSize) / scale);
 
       switch (annotation.customType) {
         case 'text-edit':
+        case 'replacement-text':
           // Add text to PDF
-          await this.addTextToPDF(page, annotation, pdfY);
+          await this.addTextToPDF(page, annotation, pdfYForText, scale);
+          break;
+
+        case 'text-cover':
+          this.addCoverToPDF(page, annotation, pdfYForRect, scale);
           break;
 
         case 'highlight':
           // Add highlight annotation
-          this.addHighlightToPDF(page, annotation, pdfY);
+          this.addHighlightToPDF(page, annotation, pdfYForRect, scale);
           break;
 
         case 'rectangle':
           // Add rectangle shape
-          this.addRectangleToPDF(page, annotation, pdfY);
+          this.addRectangleToPDF(page, annotation, pdfYForRect, scale);
           break;
 
         case 'line':
@@ -792,15 +1313,31 @@ class PDFEngine {
 
         case 'circle':
           // Add circle
-          this.addCircleToPDF(page, annotation, pdfY);
+          this.addCircleToPDF(page, annotation, pdfYForRect, scale);
           break;
+
+        default:
+          // Handle generic Fabric objects based on type
+          if (annotation.type === 'textbox' && annotation.text) {
+            await this.addTextToPDF(page, annotation, pdfYForText, scale);
+          } else if (annotation.type === 'rect') {
+            if (annotation.opacity && annotation.opacity < 1) {
+              this.addHighlightToPDF(page, annotation, pdfYForRect, scale);
+            } else {
+              this.addRectangleToPDF(page, annotation, pdfYForRect, scale);
+            }
+          } else if (annotation.type === 'line') {
+            this.addLineToPDF(page, annotation);
+          } else if (annotation.type === 'circle') {
+            this.addCircleToPDF(page, annotation, pdfYForRect, scale);
+          }
       }
     } catch (error) {
       console.error('Error applying annotation to page:', error);
     }
   }
 
-  async addTextToPDF(page, textAnnotation, pdfY) {
+  async addTextToPDF(page, textAnnotation, pdfY, scale = 1) {
     try {
       const fontName = this.mapFontName(textAnnotation.fontFamily);
       let font;
@@ -821,11 +1358,24 @@ class PDFEngine {
       }
 
       const color = this.hexToRgb(textAnnotation.fill);
+      const sanitizedText = typeof textAnnotation.text === 'string'
+        ? textAnnotation.text.normalize('NFC')
+        : '';
+      const drawScale = scale || 1;
+      const baseX = (textAnnotation.left || 0) / drawScale;
+      const baseFontSize = (textAnnotation.fontSize || 12) / drawScale;
 
-      page.drawText(textAnnotation.text, {
-        x: textAnnotation.left,
+      // FIX: User-edited text should NEVER be reversed
+      // The isReversed flag was for detecting original PDF text transformations,
+      // but when users edit text, they type normal left-to-right text
+      // So we should always write the text as-is without reversing
+      const textToWrite = sanitizedText;
+      const drawX = baseX;
+
+      page.drawText(textToWrite, {
+        x: drawX,
         y: pdfY,
-        size: textAnnotation.fontSize || 12,
+        size: baseFontSize,
         font: font,
         color: PDFLib.rgb(color.r / 255, color.g / 255, color.b / 255)
       });
@@ -834,27 +1384,43 @@ class PDFEngine {
     }
   }
 
-  addHighlightToPDF(page, highlightAnnotation, pdfY) {
-    const color = this.hexToRgb(highlightAnnotation.fill);
+  addHighlightToPDF(page, highlightAnnotation, pdfY, scale = 1) {
+    const color = this.hexToRgb(highlightAnnotation.fill || '#FFFF00');
+    const drawScale = scale || 1;
 
     page.drawRectangle({
-      x: highlightAnnotation.left,
+      x: (highlightAnnotation.left || 0) / drawScale,
       y: pdfY,
-      width: highlightAnnotation.width,
-      height: highlightAnnotation.height,
+      width: (highlightAnnotation.width || 100) / drawScale,
+      height: (highlightAnnotation.height || 20) / drawScale,
       color: PDFLib.rgb(color.r / 255, color.g / 255, color.b / 255),
-      opacity: highlightAnnotation.opacity || 0.3
+      opacity: highlightAnnotation.opacity !== undefined ? highlightAnnotation.opacity : 0.3
     });
   }
 
-  addRectangleToPDF(page, rectAnnotation, pdfY) {
-    const strokeColor = this.hexToRgb(rectAnnotation.stroke);
+  addCoverToPDF(page, coverAnnotation, pdfY, scale = 1) {
+    const color = this.hexToRgb(coverAnnotation.fill || '#FFFFFF');
+    const drawScale = scale || 1;
 
     page.drawRectangle({
-      x: rectAnnotation.left,
+      x: (coverAnnotation.left || 0) / drawScale,
       y: pdfY,
-      width: rectAnnotation.width,
-      height: rectAnnotation.height,
+      width: (coverAnnotation.width || 100) / drawScale,
+      height: (coverAnnotation.height || 20) / drawScale,
+      color: PDFLib.rgb(color.r / 255, color.g / 255, color.b / 255),
+      opacity: coverAnnotation.opacity !== undefined ? coverAnnotation.opacity : 1
+    });
+  }
+
+  addRectangleToPDF(page, rectAnnotation, pdfY, scale = 1) {
+    const strokeColor = this.hexToRgb(rectAnnotation.stroke || '#FF0000');
+    const drawScale = scale || 1;
+
+    page.drawRectangle({
+      x: (rectAnnotation.left || 0) / drawScale,
+      y: pdfY,
+      width: (rectAnnotation.width || 100) / drawScale,
+      height: (rectAnnotation.height || 100) / drawScale,
       borderColor: PDFLib.rgb(strokeColor.r / 255, strokeColor.g / 255, strokeColor.b / 255),
       borderWidth: rectAnnotation.strokeWidth || 2
     });
@@ -862,27 +1428,33 @@ class PDFEngine {
 
   addLineToPDF(page, lineAnnotation) {
     const { height } = page.getSize();
-    const strokeColor = this.hexToRgb(lineAnnotation.stroke);
+    const strokeColor = this.hexToRgb(lineAnnotation.stroke || '#FF0000');
 
-    const x1 = lineAnnotation.x1 || lineAnnotation.left;
-    const y1 = height - (lineAnnotation.y1 || lineAnnotation.top);
-    const x2 = lineAnnotation.x2 || (lineAnnotation.left + lineAnnotation.width);
-    const y2 = height - (lineAnnotation.y2 || (lineAnnotation.top + lineAnnotation.height));
+    // Use serialized absolute coordinates if available
+    const x1 = lineAnnotation.x1 !== undefined ? lineAnnotation.x1 : (lineAnnotation.left || 0);
+    const y1 = lineAnnotation.y1 !== undefined ? lineAnnotation.y1 : (lineAnnotation.top || 0);
+    const x2 = lineAnnotation.x2 !== undefined ? lineAnnotation.x2 : ((lineAnnotation.left || 0) + (lineAnnotation.width || 0));
+    const y2 = lineAnnotation.y2 !== undefined ? lineAnnotation.y2 : ((lineAnnotation.top || 0) + (lineAnnotation.height || 0));
+
+    // Convert to PDF coordinate system (origin at bottom-left)
+    const pdfY1 = height - y1;
+    const pdfY2 = height - y2;
 
     page.drawLine({
-      start: { x: x1, y: y1 },
-      end: { x: x2, y: y2 },
+      start: { x: x1, y: pdfY1 },
+      end: { x: x2, y: pdfY2 },
       thickness: lineAnnotation.strokeWidth || 2,
       color: PDFLib.rgb(strokeColor.r / 255, strokeColor.g / 255, strokeColor.b / 255)
     });
   }
 
-  addCircleToPDF(page, circleAnnotation, pdfY) {
-    const strokeColor = this.hexToRgb(circleAnnotation.stroke);
-    const radius = circleAnnotation.radius || 50;
+  addCircleToPDF(page, circleAnnotation, pdfY, scale = 1) {
+    const strokeColor = this.hexToRgb(circleAnnotation.stroke || '#FF0000');
+    const drawScale = scale || 1;
+    const radius = (circleAnnotation.radius || 50) / drawScale;
 
     page.drawCircle({
-      x: circleAnnotation.left + radius,
+      x: ((circleAnnotation.left || 0) / drawScale) + radius,
       y: pdfY + radius,
       size: radius,
       borderColor: PDFLib.rgb(strokeColor.r / 255, strokeColor.g / 255, strokeColor.b / 255),
@@ -989,90 +1561,156 @@ class PDFEngine {
   // ============================================
 
   serializeObject(obj) {
+    if (!obj) return null;
+    
+    // Handle line coordinates properly - Fabric.js lines use different coordinate system
+    let x1, y1, x2, y2;
+    if (obj.type === 'line') {
+      // Get the actual line coordinates from Fabric.js line object
+      const points = obj.calcLinePoints ? obj.calcLinePoints() : { x1: 0, y1: 0, x2: obj.width || 0, y2: obj.height || 0 };
+      x1 = (obj.left || 0) + (points.x1 || 0);
+      y1 = (obj.top || 0) + (points.y1 || 0);
+      x2 = (obj.left || 0) + (points.x2 || 0);
+      y2 = (obj.top || 0) + (points.y2 || 0);
+    }
+
     return {
       type: obj.type,
       customType: obj.customType,
       pageNumber: obj.pageNumber,
       left: obj.left,
       top: obj.top,
-      width: obj.width,
-      height: obj.height,
-      scaleX: obj.scaleX,
-      scaleY: obj.scaleY,
-      angle: obj.angle,
+      width: obj.type === 'textbox' ? obj.width : (obj.width * (obj.scaleX || 1)),
+      height: obj.type === 'textbox' ? obj.height : (obj.height * (obj.scaleY || 1)),
+      scaleX: obj.scaleX || 1,
+      scaleY: obj.scaleY || 1,
+      angle: obj.angle || 0,
       fill: obj.fill,
       stroke: obj.stroke,
       strokeWidth: obj.strokeWidth,
-      opacity: obj.opacity,
+      opacity: obj.opacity !== undefined ? obj.opacity : 1,
       text: obj.text,
       fontSize: obj.fontSize,
       fontFamily: obj.fontFamily,
-      // Line specific
-      x1: obj.x1,
-      y1: obj.y1,
-      x2: obj.x2,
-      y2: obj.y2,
+      lineHeight: obj.lineHeight,
+      // Line specific - use calculated coordinates
+      x1: obj.type === 'line' ? x1 : obj.x1,
+      y1: obj.type === 'line' ? y1 : obj.y1,
+      x2: obj.type === 'line' ? x2 : obj.x2,
+      y2: obj.type === 'line' ? y2 : obj.y2,
       // Circle specific
-      radius: obj.radius
+      radius: obj.radius,
+      // Text replacement specific - CRITICAL for persistence
+      itemIndices: obj.itemIndices ? [...obj.itemIndices] : undefined,
+      itemIndex: obj.itemIndex,
+      originalText: obj.originalText,
+      sourceScale: obj.sourceScale,
+      isReversed: obj.isReversed,
+      sourceTextWidth: obj.sourceTextWidth,
+      // Block ID for block text replacements
+      blockId: obj.blockId,
+      // Interaction state
+      selectable: obj.selectable,
+      evented: obj.evented
     };
   }
 
   deserializeObject(data) {
+    if (!data || !data.type) return null;
+    
     let obj;
 
-    switch (data.type) {
-      case 'textbox':
-        obj = new fabric.Textbox(data.text || '', {
-          left: data.left,
-          top: data.top,
-          width: data.width,
-          fontSize: data.fontSize,
-          fontFamily: data.fontFamily,
-          fill: data.fill
-        });
-        break;
+    try {
+      switch (data.type) {
+        case 'textbox':
+          obj = new fabric.Textbox(data.text || '', {
+            left: data.left || 0,
+            top: data.top || 0,
+            width: data.width || 200,
+            fontSize: data.fontSize || 12,
+            fontFamily: data.fontFamily || 'Helvetica',
+            fill: data.fill || '#000000',
+            lineHeight: data.lineHeight || 1,
+            editable: true,
+            selectable: data.selectable !== false,
+            hasControls: true,
+            hasBorders: true
+          });
+          break;
 
-      case 'rect':
-        obj = new fabric.Rect({
-          left: data.left,
-          top: data.top,
-          width: data.width,
-          height: data.height,
-          fill: data.fill,
-          stroke: data.stroke,
-          strokeWidth: data.strokeWidth,
-          opacity: data.opacity
-        });
-        break;
+        case 'rect':
+          obj = new fabric.Rect({
+            left: data.left || 0,
+            top: data.top || 0,
+            width: data.width || 100,
+            height: data.height || 100,
+            fill: data.fill || 'transparent',
+            stroke: data.stroke || '#FF0000',
+            strokeWidth: data.strokeWidth || 2,
+            opacity: data.opacity !== undefined ? data.opacity : 1,
+            selectable: data.selectable !== false,
+            hasControls: true,
+            hasBorders: true
+          });
+          break;
 
-      case 'line':
-        obj = new fabric.Line([data.x1, data.y1, data.x2, data.y2], {
-          stroke: data.stroke,
-          strokeWidth: data.strokeWidth
-        });
-        break;
+        case 'line':
+          // Reconstruct line from absolute coordinates
+          const lineX1 = data.x1 !== undefined ? data.x1 : (data.left || 0);
+          const lineY1 = data.y1 !== undefined ? data.y1 : (data.top || 0);
+          const lineX2 = data.x2 !== undefined ? data.x2 : (data.left || 0) + (data.width || 100);
+          const lineY2 = data.y2 !== undefined ? data.y2 : (data.top || 0) + (data.height || 100);
+          
+          obj = new fabric.Line([lineX1, lineY1, lineX2, lineY2], {
+            stroke: data.stroke || '#FF0000',
+            strokeWidth: data.strokeWidth || 2,
+            selectable: data.selectable !== false,
+            hasControls: true,
+            hasBorders: true
+          });
+          break;
 
-      case 'circle':
-        obj = new fabric.Circle({
-          left: data.left,
-          top: data.top,
-          radius: data.radius,
-          fill: data.fill,
-          stroke: data.stroke,
-          strokeWidth: data.strokeWidth
-        });
-        break;
+        case 'circle':
+          obj = new fabric.Circle({
+            left: data.left || 0,
+            top: data.top || 0,
+            radius: data.radius || 50,
+            fill: data.fill || 'transparent',
+            stroke: data.stroke || '#FF0000',
+            strokeWidth: data.strokeWidth || 2,
+            selectable: data.selectable !== false,
+            hasControls: true,
+            hasBorders: true
+          });
+          break;
 
-      default:
-        return null;
+        default:
+          console.warn('Unknown object type for deserialization:', data.type);
+          return null;
+      }
+    } catch (error) {
+      console.error('Error deserializing object:', error, data);
+      return null;
     }
 
     if (obj) {
       obj.customType = data.customType;
       obj.pageNumber = data.pageNumber;
-      obj.scaleX = data.scaleX || 1;
-      obj.scaleY = data.scaleY || 1;
+      // Don't apply scaleX/scaleY as we've already scaled the dimensions
       obj.angle = data.angle || 0;
+      // Restore text replacement specific properties - CRITICAL for persistence
+      if (data.itemIndices) obj.itemIndices = [...data.itemIndices];
+      if (data.itemIndex !== undefined) obj.itemIndex = data.itemIndex;
+      if (data.originalText) obj.originalText = data.originalText;
+      if (data.sourceScale) obj.sourceScale = data.sourceScale;
+      if (data.isReversed !== undefined) obj.isReversed = data.isReversed;
+      if (data.sourceTextWidth) obj.sourceTextWidth = data.sourceTextWidth;
+      if (data.blockId) obj.blockId = data.blockId;
+      // Restore interaction state for covers
+      if (data.customType === 'text-cover' || data.customType === 'editing-cover') {
+        obj.selectable = false;
+        obj.evented = false;
+      }
     }
 
     return obj;
@@ -1191,6 +1829,66 @@ class PDFEngine {
   // Cleanup
   // ============================================
 
+  /**
+   * Cleanup any active editing state
+   * Call this before switching tools or starting a new edit
+   */
+  cleanupActiveEditing() {
+    // Clean up block editor if active
+    if (this.activeBlockEditor) {
+      try {
+        this.activeBlockEditor.cleanup();
+      } catch (e) {
+        console.warn('Error cleaning up block editor:', e);
+      }
+      this.activeBlockEditor = null;
+    }
+
+    // Clean up any DOM editing covers
+    const domCovers = document.querySelectorAll('.editing-cover-div');
+    domCovers.forEach(cover => {
+      try {
+        cover.remove();
+      } catch (e) {
+        console.warn('Error removing DOM cover:', e);
+      }
+    });
+
+    // Clean up any Fabric editing covers (temporary covers used during editing)
+    if (this.fabricCanvas) {
+      const editingCovers = this.fabricCanvas.getObjects().filter(
+        obj => obj.customType === 'editing-cover'
+      );
+      editingCovers.forEach(cover => {
+        this.fabricCanvas.remove(cover);
+      });
+    }
+
+    // Reset any contentEditable elements in the text layer
+    const editingItems = document.querySelectorAll('.text-item[contenteditable="true"]');
+    editingItems.forEach(item => {
+      item.contentEditable = 'false';
+      item.classList.remove('editing');
+    });
+
+    // Clean up any block editors in the DOM
+    const blockEditors = document.querySelectorAll('.text-block-editor');
+    blockEditors.forEach(editor => {
+      try {
+        editor.remove();
+      } catch (e) {
+        console.warn('Error removing block editor:', e);
+      }
+    });
+
+    // Render the canvas to reflect changes
+    if (this.fabricCanvas) {
+      this.fabricCanvas.renderAll();
+    }
+
+    console.log('Active editing state cleaned up');
+  }
+
   destroy() {
     // Terminate worker
     if (this.workerManager) {
@@ -1242,6 +1940,25 @@ class PDFEngine {
 
   getSelectedObjects() {
     return this.fabricCanvas.getActiveObjects();
+  }
+
+  // ============================================
+  // Page Rotation
+  // ============================================
+
+  async rotatePage(pageNumber, angle) {
+    try {
+      const currentRotation = this.pageRotations.get(pageNumber) || 0;
+      const newRotation = (currentRotation + angle + 360) % 360;
+      this.pageRotations.set(pageNumber, newRotation);
+
+      console.log(`Rotating page ${pageNumber} by ${angle}° (new rotation: ${newRotation}°)`);
+      
+      return { success: true, rotation: newRotation };
+    } catch (error) {
+      console.error('Error rotating page:', error);
+      return { success: false, error: error.message };
+    }
   }
 }
 

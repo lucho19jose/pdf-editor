@@ -10,7 +10,14 @@
       "mcp__chrome-devtools__take_screenshot",
       "mcp__chrome-devtools__list_console_messages",
       "mcp__chrome-devtools__navigate_page",
-      "mcp__chrome-devtools__click"
+      "mcp__chrome-devtools__click",
+      "mcp__chrome-devtools__list_pages",
+      "Bash(npm start)",
+      "Bash(dir \"%USERPROFILE%\\\\Downloads\\\\dummy.pdf\")",
+      "mcp__chrome-devtools__upload_file",
+      "mcp__chrome-devtools__evaluate_script",
+      "Bash(xargs ls:*)",
+      "mcp__chrome-devtools__wait_for"
     ]
   }
 }
